@@ -1,0 +1,9 @@
+# 编译产物
+cmake-build-debug/
+cmake-build-release/
+build/
+
+# IDE
+.idea/
+.vscode/
+*.user
