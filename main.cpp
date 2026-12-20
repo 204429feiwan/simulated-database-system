@@ -10,6 +10,7 @@
 #include <QHeaderView>
 #include <QMessageBox>
 #include <QFile>
+#include <QSaveFile>
 #include <QLabel>
 #include <QGraphicsDropShadowEffect>
 #include <QRegularExpression>
@@ -539,6 +540,69 @@ static QStringList splitCsvLine(const QString &line, QString &err)
 
     parts << current;
     return parts;
+}
+
+static bool validateTableRows(const QString &tableName, const QStringList &headers,
+                              const QList<QStringList> &rows, QString &err)
+{
+    const QString table = tableName.trimmed().toLower();
+    const QStringList keyFields = table == "tab_score" ? QStringList{"stu_id", "course_id"} : QStringList{"id"};
+    QList<int> keyIndexes;
+    for (const QString &field : keyFields)
+    {
+        const int index = headerIndex(headers, field);
+        if (index < 0) { err = "CSV 缺少主键字段：" + field; return false; }
+        keyIndexes << index;
+    }
+    QSet<QString> keys;
+    for (int rowIndex = 0; rowIndex < rows.size(); ++rowIndex)
+    {
+        const QStringList &row = rows[rowIndex];
+        if (row.size() != headers.size())
+        {
+            err = QString("第 %1 条记录列数错误：应为 %2 列，实际为 %3 列").arg(rowIndex + 1).arg(headers.size()).arg(row.size());
+            return false;
+        }
+        for (int column = 0; column < headers.size(); ++column)
+        {
+            const QString field = canonicalFieldName(headers[column]);
+            const QString value = row[column].trimmed();
+            if (value.isEmpty())
+            {
+                err = QString("第 %1 条记录的 %2 不能为空").arg(rowIndex + 1).arg(headers[column]);
+                return false;
+            }
+            if (field == "id" || field == "stu_id" || field == "course_id" || field == "clazz_id")
+            {
+                static const QRegularExpression digits(R"(^\d+$)");
+                if (!digits.match(value).hasMatch())
+                {
+                    err = QString("第 %1 条记录的 %2 必须是数字").arg(rowIndex + 1).arg(headers[column]);
+                    return false;
+                }
+            }
+            else if (field == "result")
+            {
+                bool ok = false;
+                const int score = value.toInt(&ok);
+                if (!ok || score < 0 || score > 100)
+                {
+                    err = QString("第 %1 条记录的成绩必须是 0 到 100 之间的整数").arg(rowIndex + 1);
+                    return false;
+                }
+            }
+        }
+        QStringList keyParts;
+        for (const int index : keyIndexes) keyParts << row[index].trimmed();
+        const QString key = keyParts.join(QChar(0x1f));
+        if (keys.contains(key))
+        {
+            err = QString("主键重复：%1").arg(keyParts.join(", "));
+            return false;
+        }
+        keys.insert(key);
+    }
+    return true;
 }
 
 static bool isQuoteChar(QChar ch)
@@ -1808,7 +1872,58 @@ public:
             setSqlText("select * from tab_student");
         }
 
-        loadCSVData("tab_student");
+        if (!QCoreApplication::arguments().contains("--self-test") && !QCoreApplication::arguments().contains("--check-data"))
+            loadCSVData("tab_student");
+    }
+
+    int checkDataFiles()
+    {
+        for (auto it = tableToFile().cbegin(); it != tableToFile().cend(); ++it)
+        {
+            TableData table;
+            QString err;
+            if (!loadTableData(it.key(), table, err))
+            {
+                qCritical().noquote() << it.key() << ":" << err;
+                return 1;
+            }
+        }
+        qInfo() << "DATA_CHECK_OK";
+        return 0;
+    }
+
+    int runSelfTest()
+    {
+        auto execute = [this](const QString &sql, bool expected, const QString &name) {
+            QString err;
+            const bool actual = executeSQL(sql, err);
+            if (actual != expected)
+            {
+                qCritical().noquote() << "SELF_TEST_FAIL" << name << err;
+                return false;
+            }
+            return true;
+        };
+        if (checkDataFiles() != 0) return 1;
+        if (!execute("select * from tab_student", true, "load")) return 1;
+        if (!execute("insert into tab_student values('9999999999','回归测试学生','测试','101')", true, "insert")) return 1;
+        if (!execute("insert into tab_student values('9999999999','重复学生','测试','101')", false, "duplicate")) return 1;
+        if (!execute("insert into tab_student values('9999999998','','测试','101')", false, "empty-name")) return 1;
+        if (!execute("insert into tab_student values('bad-id','非法数字','测试','101')", false, "invalid-number")) return 1;
+        if (!execute("select * from tab_student where id='9999999999'", true, "query")) return 1;
+        if (currentRows.size() != 1) { qCritical() << "SELF_TEST_FAIL query-count"; return 1; }
+        if (!execute("update tab_student set name='回归测试学生已修改' where id='9999999999'", true, "update")) return 1;
+        if (!execute("select * from tab_student where id='9999999999' and name='回归测试学生已修改'", true, "query-updated")) return 1;
+        if (currentRows.size() != 1) { qCritical() << "SELF_TEST_FAIL update-count"; return 1; }
+        if (!execute("insert into tab_score values('9999999999','1101','101')", false, "score-range")) return 1;
+        if (!execute("delete from tab_student where id='9999999999'", true, "delete")) return 1;
+        if (!execute("select * from tab_student where id='9999999999'", true, "query-deleted")) return 1;
+        if (!currentRows.isEmpty()) { qCritical() << "SELF_TEST_FAIL delete-count"; return 1; }
+        if (!execute("", false, "empty-sql")) return 1;
+        if (!execute("select * from tab_student where id='not-found'", true, "not-found")) return 1;
+        if (!currentRows.isEmpty()) { qCritical() << "SELF_TEST_FAIL not-found-count"; return 1; }
+        qInfo() << "SELF_TEST_OK";
+        return 0;
     }
 
 private:
@@ -2813,20 +2928,16 @@ private:
 
     QString resolveDataPath(const QString &relativePath)
     {
+        const QString overrideDir = qEnvironmentVariable("SCJ_DATA_DIR").trimmed();
+        if (!overrideDir.isEmpty()) return QDir(overrideDir).absoluteFilePath(relativePath);
         const QStringList candidates = {
-            QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../data/" + relativePath),
             QDir(QCoreApplication::applicationDirPath()).filePath("data/" + relativePath),
-            QDir("D:/SCJDataSystem01/data").filePath(relativePath),
+            QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../data/" + relativePath),
             QDir(QDir::currentPath()).filePath("data/" + relativePath),
             QDir(QDir::currentPath()).absoluteFilePath("../data/" + relativePath)};
-
-        for (const QString &p : candidates)
-        {
-            if (QFile::exists(p))
-                return p;
-        }
-
-        return candidates.at(2);
+        for (const QString &candidate : candidates)
+            if (QFile::exists(candidate)) return candidate;
+        return candidates.first();
     }
 
     bool loadTableData(const QString &tableName, TableData &out, QString &err)
@@ -2904,19 +3015,16 @@ private:
                 cell = cell.trimmed();
             }
 
-            if (row.size() > out.headers.size())
+            if (row.size() != out.headers.size())
             {
-                err = QString("第 %1 行列数超出表头列数").arg(i + 1);
+                err = QString("第 %1 行列数错误：应为 %2 列，实际为 %3 列").arg(i + 1).arg(out.headers.size()).arg(row.size());
                 return false;
             }
-
-            while (row.size() < out.headers.size())
-            {
-                row << "";
-            }
-
             out.rows << row;
         }
+
+        if (!validateTableRows(tableName, out.headers, out.rows, err))
+            return false;
 
         return true;
     }
@@ -2930,11 +3038,17 @@ private:
         }
 
         const QString path = resolveDataPath(tableToFile().value(tableName));
-        QFile file(path);
-
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        const QFileInfo fileInfo(path);
+        if (!fileInfo.dir().exists())
         {
-            err = "CSV 文件写入失败：" + path;
+            err = "CSV 数据目录不存在：" + fileInfo.dir().absolutePath();
+            return false;
+        }
+        if (!validateTableRows(tableName, headers, rows, err)) return false;
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly))
+        {
+            err = "CSV 文件写入失败：" + path + "（" + file.errorString() + "）";
             return false;
         }
 
@@ -2963,12 +3077,15 @@ private:
 
         if (file.write(out) != out.size())
         {
-            file.close();
+            file.cancelWriting();
             err = "CSV 文件写入不完整：" + path;
             return false;
         }
-
-        file.close();
+        if (!file.commit())
+        {
+            err = "CSV 文件保存失败：" + path + "（" + file.errorString() + "）";
+            return false;
+        }
         return true;
     }
 
@@ -4177,6 +4294,11 @@ int main(int argc, char *argv[])
     app.setFont(font);
 
     DataQuerySystem window;
+    if (QCoreApplication::arguments().contains("--check-data"))
+        return window.checkDataFiles();
+    if (QCoreApplication::arguments().contains("--self-test"))
+        return window.runSelfTest();
+
     window.show();
 
     return app.exec();
